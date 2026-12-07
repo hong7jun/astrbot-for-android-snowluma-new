@@ -47,7 +47,7 @@
 
 ## 快速使用
 
-1. 前往 [Releases](https://github.com/hong7jun/astrbot-for-android-snowluma-new/releases/tag/v1.3.0-snowluma-11) 下载 `AstrBot-for-Android-v1.3.0-snowluma-11-arm64-v8a.apk`（SHA-256：`98c4dfa84a3314822a52b0a9ac04ce5a8e9f527872b50e9f19c37a6e59386061`）。
+1. 前往 [Releases](https://github.com/hong7jun/astrbot-for-android-snowluma-new/releases/tag/v1.3.0-snowluma-11) 下载 `AstrBot-for-Android-v1.3.0-snowluma-11-arm64-v8a.apk`（SHA-256：`59b5ba4bef3bc24a5fb6e6e8b04981b6906b8a87c6e8f23c3a954ca245361ed7`）。
 2. **升级与迁移注意**：
    - 已安装本仓库 `v1.3.0-snowluma-9` 的用户使用同一签名，**直接覆盖安装即可，无需卸载**，原有 Ubuntu 环境、AstrBot 配置与 QQ 登录态均会保留；
    - 从其他签名旧版迁移时，请先在旧 App 导出**便携备份**（如需保留已登录的 QQ 与 SnowLuma 配置，请一并备份 `qq-home`、`program/config`、`program/data` 及 `/persistent/snowluma`），卸载旧包后再安装本 APK。
