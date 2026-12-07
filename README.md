@@ -1,7 +1,7 @@
 # AstrBot for Android · SnowLuma 适配更新版
 
 <p>
-  <a href="https://github.com/hong7jun/astrbot-for-android-snowluma-new/releases/tag/v1.3.0-snowluma-9"><img src="https://img.shields.io/badge/Release-v1.3.0--snowluma--9-3867FF?style=flat-square" alt="Release v1.3.0-snowluma-9" /></a>
+  <a href="https://github.com/hong7jun/astrbot-for-android-snowluma-new/releases/tag/v1.3.0-snowluma-11"><img src="https://img.shields.io/badge/Release-v1.3.0--snowluma--11-3867FF?style=flat-square" alt="Release v1.3.0-snowluma-11" /></a>
   <img src="https://img.shields.io/badge/Linux_QQ-3.2.36--55123-12B7F5?style=flat-square" alt="Linux QQ 3.2.36-55123" />
   <img src="https://img.shields.io/badge/SnowLuma-v2.4.2-0A7E8C?style=flat-square" alt="SnowLuma v2.4.2" />
   <img src="https://img.shields.io/badge/Android-8.0%2B_ARM64-3DDC84?style=flat-square" alt="Android 8.0+ ARM64" />
@@ -38,12 +38,19 @@
 2. **本地已装接管**：若共享目录未放离线包，但容器内已有通过依赖自检的 QQ 或 SnowLuma 程序目录，自动补齐状态标记直接接管，无需重复下载；
 3. **本仓 Release 在线下载**：从 [本仓库 Release (`v1.3.0-snowluma-9`)](https://github.com/hong7jun/astrbot-for-android-snowluma-new/releases/tag/v1.3.0-snowluma-9) 拉取，已开启 HTTP 302 重定向，直连失败时依次自动尝试 `ghfast.top` 与 `gh-proxy.com` 镜像。
 
+### 4. `v1.3.0-snowluma-11` 稳定性、保活与诊断增强
+- **根治 SnowLuma 退出时的 `write EPIPE` 日志风暴**：新增 Node 预加载管道守卫（`pipe-guard.cjs`，由 `start.sh` 自动注入），在 `stdout`/`stderr` 管道断开后静默控制台输出，彻底阻断 `EPIPE → uncaughtException → log.error` 的自激刷屏循环；`SnowLumaEngine` 的 `start`/`stop`/`close` 增加 `Mutex` 串行保护、调用源与退出码 UTC 日志，以及连续 EPIPE 输出限流兜底；修正重启与切回 NapCat 时的停止顺序。
+- **增强息屏 Wi-Fi 保活**：`RuntimeService` 随 `PARTIAL_WAKE_LOCK` 一并持有 `WifiLock`（Android 10+ 低延迟模式），并在服务销毁时安全释放。
+- **强化 QQ 掉线诊断与日志留存**：QQ 启动链退出时同步记录 UTC 时间、会话 ID、退出码与电源/网络状态；诊断包新增 UTC 时间戳、时区、`desktop`/`snowluma` 状态、`machine-id` SHA-256 哈希、目录元数据以及脱敏尾日志（`snowluma-program.log`、`qq-launcher.log`、`qq-updater.log`）；日志自动清理扩展至 SnowLuma 程序日志与独立 QQ 的 `.qqxlog`。
+
 ---
 
 ## 快速使用
 
-1. 前往 [Releases](https://github.com/hong7jun/astrbot-for-android-snowluma-new/releases/tag/v1.3.0-snowluma-9) 下载 `AstrBot-for-Android-v1.3.0-snowluma-9-arm64-v8a.apk`。
-2. **从旧版迁移注意**：本包使用独立签名，安装前请先在旧 App 导出**便携备份**（如需保留已登录的 QQ 与 SnowLuma 配置，请一并备份 `qq-home`、`program/config`、`program/data` 及 `/persistent/snowluma`），卸载旧包后再安装本 APK。
+1. 前往 [Releases](https://github.com/hong7jun/astrbot-for-android-snowluma-new/releases/tag/v1.3.0-snowluma-11) 下载 `AstrBot-for-Android-v1.3.0-snowluma-11-arm64-v8a.apk`（SHA-256：`98c4dfa84a3314822a52b0a9ac04ce5a8e9f527872b50e9f19c37a6e59386061`）。
+2. **升级与迁移注意**：
+   - 已安装本仓库 `v1.3.0-snowluma-9` 的用户使用同一签名，**直接覆盖安装即可，无需卸载**，原有 Ubuntu 环境、AstrBot 配置与 QQ 登录态均会保留；
+   - 从其他签名旧版迁移时，请先在旧 App 导出**便携备份**（如需保留已登录的 QQ 与 SnowLuma 配置，请一并备份 `qq-home`、`program/config`、`program/data` 及 `/persistent/snowluma`），卸载旧包后再安装本 APK。
 3. 初始化 Ubuntu 运行环境后，直接在 App 内依次安装 **Ubuntu 桌面 → 原版 QQ → SnowLuma**：
    - 如网络不便，也可提前把 Release 中的 `linuxqq_3.2.36-55123_arm64.deb` 与 `SnowLuma-v2.4.2-linux-arm64.tar.gz` 放入 `/sdcard/Android/data/io.astrbot.android/files/shared/`，App 会自动走离线安装。
 4. 在内置桌面（`127.0.0.1:6081`）扫码登录 QQ，在 SnowLuma 后台（`127.0.0.1:5099`）配置反向 WebSocket 指向 `ws://127.0.0.1:6199/ws` 即可对接 AstrBot。
@@ -65,7 +72,7 @@ adb shell device_config put activity_manager max_phantom_processes 2147483647
 构建完整 APK 需要官方 `v1.3.0` 运行镜像与本地签名配置，详见 [docs/构建指南.md](./docs/构建指南.md) 与 [docs/SnowLuma扩展.md](./docs/SnowLuma扩展.md)：
 
 ```bash
-./gradlew -PbundledRuntime=true -PappVersionCode=10039 -PappVersionName=1.3.0-snowluma-9 :app:assembleBundledRelease
+./gradlew -PbundledRuntime=true -PappVersionCode=10041 -PappVersionName=1.3.0-snowluma-11 :app:assembleBundledRelease
 ```
 
 ---
