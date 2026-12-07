@@ -36,7 +36,7 @@
 在 App 内点击「安装原版 QQ」或「安装 SnowLuma」时，按以下顺序自动处理：
 1. **离线包优先**：自动扫描 `/android-share/`（宿主路径 `/sdcard/Android/data/io.astrbot.android/files/shared/`）中的 `.deb` / `.tar.gz` 并校验安装；
 2. **本地已装接管**：若共享目录未放离线包，但容器内已有通过依赖自检的 QQ 或 SnowLuma 程序目录，自动补齐状态标记直接接管，无需重复下载；
-3. **本仓 Release 在线下载**：从 [本仓库 Release (`v1.3.0-snowluma-9`)](https://github.com/hong7jun/astrbot-for-android-snowluma-new/releases/tag/v1.3.0-snowluma-9) 拉取，已开启 HTTP 302 重定向，直连失败时依次自动尝试 `ghfast.top` 与 `gh-proxy.com` 镜像。
+3. **本仓 Release 在线下载**：从 [本仓库 Release (`v1.3.0-snowluma-11`)](https://github.com/hong7jun/astrbot-for-android-snowluma-new/releases/tag/v1.3.0-snowluma-11) 拉取，已开启 HTTP 302 重定向，直连失败时依次自动尝试 `ghfast.top` 与 `gh-proxy.com` 镜像。
 
 ### 4. `v1.3.0-snowluma-11` 稳定性、保活与诊断增强
 - **根治 SnowLuma 退出时的 `write EPIPE` 日志风暴**：新增 Node 预加载管道守卫（`pipe-guard.cjs`，由 `start.sh` 自动注入），在 `stdout`/`stderr` 管道断开后静默控制台输出，彻底阻断 `EPIPE → uncaughtException → log.error` 的自激刷屏循环；`SnowLumaEngine` 的 `start`/`stop`/`close` 增加 `Mutex` 串行保护、调用源与退出码 UTC 日志，以及连续 EPIPE 输出限流兜底；修正重启与切回 NapCat 时的停止顺序。
