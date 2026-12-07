@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "version": "2.4.2",
+  "architecture": "arm64",
+  "release": "https://github.com/hong7jun/astrbot-for-android-snowluma-new/releases/tag/v1.3.0-snowluma-9",
+  "asset": {
+    "name": "SnowLuma-v2.4.2-linux-arm64.tar.gz",
+    "url": "https://github.com/hong7jun/astrbot-for-android-snowluma-new/releases/download/v1.3.0-snowluma-9/SnowLuma-v2.4.2-linux-arm64.tar.gz",
+    "bytes": 52545976,
+    "sha256": "c4bcff22828fb465d6fbd8caa375e82432fd3af684b297c43f2c428a2de2200c"
+  },
+  "hook": {
+    "library": "native/snowluma-linux-arm64.so",
+    "symbol": "snowluma_linux_hook_start_dynamic",
+    "waitModule": "wrapper.node"
+  },
+  "webui": {
+    "host": "127.0.0.1",
+    "port": 5099
+  }
+}

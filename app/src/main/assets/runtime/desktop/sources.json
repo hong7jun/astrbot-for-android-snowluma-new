@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "ubuntuVersion": "24.04",
+  "architecture": "arm64",
+  "packages": ["xvfb", "xauth", "fluxbox", "feh", "x11vnc", "novnc", "websockify", "dbus-x11", "fonts-wqy-zenhei", "tmux", "x11-utils", "build-essential", "python3", "curl", "ca-certificates"],
+  "qq": {
+    "version": "3.2.36-55123",
+    "url": "https://github.com/hong7jun/astrbot-for-android-snowluma-new/releases/download/v1.3.0-snowluma-9/linuxqq_3.2.36-55123_arm64.deb",
+    "bytes": 210107460,
+    "sha256": "9cb27974987d012d4997f7f86c5dabae0e8393f309c3171913a4eb815f771b25"
+  }
+}

@@ -1,0 +1,277 @@
+package io.astrbot.android.runtime
+
+import android.content.Context
+import android.os.StatFs
+import android.system.Os
+import io.astrbot.android.AppText
+import io.astrbot.android.LocalizedStateException
+import io.astrbot.android.R
+import io.astrbot.android.checkLocalized
+import io.astrbot.android.core.SecretRedactor
+import kotlinx.coroutines.*
+import okhttp3.OkHttpClient
+import org.json.JSONObject
+import java.io.File
+import java.security.SecureRandom
+import java.util.concurrent.TimeUnit
+
+data class DesktopConfiguration(val installed: Boolean = false, val qqInstalled: Boolean = false, val qqUpdateAvailable: Boolean = false)
+
+internal fun downloadUrls(url: String): List<String> = if (url.startsWith("https://github.com/")) {
+    listOf(url, "https://ghfast.top/$url", "https://gh-proxy.com/$url")
+} else {
+    listOf(url)
+}
+
+/** Generic, optional Linux tools. No third-party bridge or installer is bundled or invoked. */
+class DesktopRepository(private val context: Context) {
+    val directory = File(context.filesDir, "manager/extensions/desktop")
+    val sharedDirectory = File(context.getExternalFilesDir(null) ?: context.filesDir, "shared")
+    private val runtime = BootstrapRuntime(context)
+    private val marker get() = File(runtime.rootfs, "var/lib/astrbot-manager/desktop.json")
+    private val preferences = context.getSharedPreferences("manager", Context.MODE_PRIVATE)
+    private val source by lazy { context.assets.open("runtime/desktop/sources.json").bufferedReader().use { JSONObject(it.readText()) } }
+    val qqVersion: String get() = source.getJSONObject("qq").getString("version")
+    private val compatibilityDigest by lazy {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        for (name in listOf("guest_compat.c", "proc_locks.py", "guest-compat"))
+            context.assets.open("runtime/desktop/$name").use { digest.update(it.readBytes()) }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun desktopToolsPresent() = File(directory, "libguest-compat.so").isFile &&
+        !File(marker.path.removeSuffix(".json") + ".pending").exists() &&
+        listOf("Xvfb", "xauth", "fluxbox", "feh", "x11vnc", "websockify", "tmux", "xdpyinfo", "dbus-run-session", "gcc", "g++", "make", "python3", "curl").all {
+            File(runtime.rootfs, "usr/bin/$it").isFile
+        } && File(runtime.rootfs, "usr/share/novnc/vnc.html").isFile
+
+    fun configuration(): DesktopConfiguration {
+        val desktopMarker = DurableFiles.read(marker)
+        val installed = desktopMarker?.optInt("schemaVersion") == 1 &&
+            desktopMarker.optString("compatibilitySHA256") == compatibilityDigest &&
+            desktopToolsPresent()
+        val qqMarker = DurableFiles.read(File(directory, "qq.json"))
+        val qqPresent = qqMarker?.optInt("schemaVersion") == 1 && File(directory, "qq/opt/QQ/qq").isFile
+        val pinnedSha = source.getJSONObject("qq").getString("sha256")
+        val markerSha = qqMarker?.optString("archiveSHA256").orEmpty()
+        val qq = qqPresent && markerSha.isNotBlank() &&
+            (markerSha == pinnedSha || qqMarker?.optBoolean("customOffline", false) == true)
+        return DesktopConfiguration(installed, qq, qqPresent && !qq)
+    }
+
+    fun desired() = preferences.getBoolean("desired_desktop", false)
+    fun qqDesired() = preferences.getBoolean("desired_desktop_qq", false)
+    fun setDesired(value: Boolean) { check(preferences.edit().putBoolean("desired_desktop", value).commit()) }
+    fun setQqDesired(value: Boolean) { check(preferences.edit().putBoolean("desired_desktop_qq", value).commit()) }
+
+    fun prepareAssets() {
+        directory.mkdirs(); Os.chmod(directory.path, 448)
+        for (name in listOf("sources.json", "install.py", "desktop.sh", "qq.sh", "processes.py", "guest_compat.c", "proc_locks.py", "guest-compat")) {
+            val contents = context.assets.open("runtime/desktop/$name").use { it.readBytes() }
+            val target = File(directory, name)
+            if (!target.isFile || !target.readBytes().contentEquals(contents)) {
+                val staged = File(directory, "$name.new")
+                staged.writeBytes(contents); Os.chmod(staged.path, 448); Os.rename(staged.path, target.path)
+            }
+        }
+    }
+
+    suspend fun recoverProcesses(role: String, session: String? = null) {
+        require(role == "desktop" || role == "qq")
+        if (!File(runtime.rootfs, "usr/bin/python3").isFile ||
+            !File(directory, "processes").isDirectory && !File(directory, "logs").isDirectory) return
+        prepareAssets()
+        val command = listOf("/usr/bin/python3", "$GUEST/processes.py", "cleanup", role) +
+            (session?.let { listOf("--session", it) } ?: emptyList())
+        val result = runtime.execute(*command.toTypedArray(), timeoutSeconds = 20)
+        RuntimeStore.log(context, LogCategory.DESKTOP).append(SecretRedactor.redact(result.output.trim()).take(4096))
+        checkLocalized(result.exitCode == 0) { AppText.get(R.string.desktop_process_recovery_failed) }
+    }
+
+    suspend fun install(progress: (String) -> Unit) = withContext(Dispatchers.IO) {
+        checkLocalized(runtime.abi == "arm64-v8a") { AppText.get(R.string.desktop_arm64) }
+        checkLocalized(File(runtime.rootfs, ".astrbot-bootstrap.json").isFile) { AppText.get(R.string.cpolar_initialize_first) }
+        checkLocalized(StatFs(context.filesDir.path).availableBytes >= 384L * 1024 * 1024) { AppText.get(R.string.desktop_space) }
+        prepareAssets()
+        val previousMarker = DurableFiles.read(marker)
+        val canRepairCompatibility = previousMarker?.optInt("schemaVersion") == 1 &&
+            previousMarker.optJSONArray("packages") != null &&
+            previousMarker.optString("compatibilitySHA256").let { it.isNotBlank() && it != compatibilityDigest } &&
+            desktopToolsPresent()
+        if (canRepairCompatibility) {
+            progress(AppText.get(R.string.desktop_installing))
+            runInstaller("compat", 180)
+        }
+        if (!configuration().installed) {
+            progress(AppText.get(R.string.desktop_installing))
+            checkLocalized(runInstaller("dependencies", 1200) == 0 && configuration().installed) { AppText.get(R.string.desktop_install_failed) }
+        }
+        prepareAccess()
+        val commands = runtime.execute("/bin/bash", "-lc",
+            "ln -sfn '$GUEST/desktop.sh' /usr/local/bin/desktop-start; ln -sfn '$GUEST/qq.sh' /usr/local/bin/qq-desktop; ln -sfn '$GUEST/guest-compat' /usr/local/bin/guest-compat")
+        checkLocalized(commands.exitCode == 0) { AppText.get(R.string.desktop_install_failed) }
+    }
+
+    suspend fun prepareAccess() = withContext(Dispatchers.IO) {
+        prepareAssets()
+        val secret = File(directory, "password")
+        if (!secret.isFile || !File(directory, "vnc.passwd").isFile) {
+            val alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+            val random = SecureRandom()
+            val password = buildString { repeat(8) { append(alphabet[random.nextInt(alphabet.length)]) } }
+            val result = runtime.execute("/usr/bin/x11vnc", "-storepasswd", password, "$GUEST/vnc.passwd")
+            checkLocalized(result.exitCode == 0) { AppText.get(R.string.desktop_access_failed) }
+            secret.writeText(password); Os.chmod(secret.path, 384)
+            Os.chmod(File(directory, "vnc.passwd").path, 384)
+        }
+        if (!File(directory, "Xauthority").isFile) {
+            val cookie = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+            val result = runtime.execute("/usr/bin/xauth", "-f", "$GUEST/Xauthority", "add", ":20", ".", cookie)
+            checkLocalized(result.exitCode == 0) { AppText.get(R.string.desktop_access_failed) }
+            Os.chmod(File(directory, "Xauthority").path, 384)
+        }
+    }
+
+    fun password(): String = File(directory, "password").readText().trim().also { require(it.length == 8) }
+
+    suspend fun installQq(progress: (String) -> Unit) = withContext(Dispatchers.IO) {
+        checkLocalized(configuration().installed) { AppText.get(R.string.desktop_install_first) }
+        checkLocalized(StatFs(context.filesDir.path).availableBytes >= 1024L * 1024 * 1024) { AppText.get(R.string.desktop_qq_space) }
+        prepareAssets()
+        val spec = source.getJSONObject("qq")
+        val pinnedSha = spec.getString("sha256")
+        val offlineName = "linuxqq_${spec.getString("version")}_arm64.deb"
+        val offline = findOfflineQqDeb(spec.getString("version"), pinnedSha)
+        val archive = File(directory, "download.deb")
+        val resume = File(directory,"download-source.json")
+        if (offline != null) {
+            progress(AppText.get(R.string.desktop_qq_importing_offline, offline.name))
+            archive.delete()
+            offline.copyTo(archive, overwrite = true)
+            DurableFiles.removeRecord(resume)
+            val allowCustom = CpolarRepository.digest(archive) != pinnedSha
+            DesktopInstallStore.phase(DesktopInstallStage.VERIFYING)
+            DesktopInstallStore.phase(DesktopInstallStage.INSTALLING)
+            progress(AppText.get(R.string.desktop_qq_unpacking))
+            val environment = if (allowCustom) mapOf("ASTRBOT_DESKTOP_ALLOW_CUSTOM_QQ" to "1") else emptyMap()
+            checkLocalized(runInstaller("qq", 180, environment) == 0 && configuration().qqInstalled) { AppText.get(R.string.desktop_qq_failed) }
+            archive.delete()
+            return@withContext
+        }
+        if (File(directory, "qq/opt/QQ/qq").isFile &&
+            File(directory, "qq/opt/QQ/resources/app/package.json").isFile) {
+            progress(AppText.get(R.string.desktop_qq_adopting_local))
+            if (runInstaller("qq-adopt", 120) == 0 && configuration().qqInstalled) return@withContext
+        }
+        if (DurableFiles.read(resume)?.optString("sha256") != pinnedSha || archive.length() > spec.getLong("bytes")) archive.delete()
+        DurableFiles.write(resume,JSONObject().put("sha256",pinnedSha))
+        val client = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.MINUTES).followRedirects(true).followSslRedirects(true).build()
+        try {
+            progress(AppText.get(R.string.desktop_qq_downloading))
+            var lastFailure: Exception? = null
+            var verified = false
+            for (candidate in downloadUrls(spec.getString("url"))) {
+                try {
+                    DesktopDownload.download(client, candidate, archive, spec.getLong("bytes"))
+                    DesktopInstallStore.phase(DesktopInstallStage.VERIFYING)
+                    val actualSha = CpolarRepository.digest(archive)
+                    if (archive.length() == spec.getLong("bytes") && actualSha == pinnedSha) {
+                        verified = true
+                        break
+                    }
+                    lastFailure = LocalizedStateException(AppText.get(R.string.desktop_integrity_failed))
+                    archive.delete()
+                    DurableFiles.removeRecord(resume)
+                } catch (failure: CancellationException) {
+                    throw failure
+                } catch (failure: Exception) {
+                    lastFailure = failure
+                    archive.delete()
+                    DurableFiles.removeRecord(resume)
+                }
+            }
+            if (!verified) {
+                throw LocalizedStateException(AppText.get(R.string.desktop_qq_offline_required, offlineName), lastFailure)
+            }
+            DesktopInstallStore.phase(DesktopInstallStage.INSTALLING)
+            progress(AppText.get(R.string.desktop_qq_unpacking))
+            checkLocalized(runInstaller("qq", 180) == 0 && configuration().qqInstalled) { AppText.get(R.string.desktop_qq_failed) }
+            archive.delete(); DurableFiles.removeRecord(resume)
+        } finally {
+            client.dispatcher.executorService.shutdown(); client.connectionPool.evictAll()
+        }
+    }
+
+    fun findOfflineQqDeb(expectedVersion: String, expectedSha256: String): File? {
+        val exact = "linuxqq_${expectedVersion}_arm64.deb"
+        val pattern = Regex("(?i)(linuxqq|qq).*arm64.*\\.deb$")
+        val candidates = sharedDirectory.listFiles()?.filter {
+            it.isFile && !java.nio.file.Files.isSymbolicLink(it.toPath()) && (it.name == exact || pattern.matches(it.name))
+        }.orEmpty()
+        if (candidates.isEmpty()) return null
+        val digests = candidates.associateWith { runCatching { CpolarRepository.digest(it) }.getOrNull() }
+        val pool = candidates.filter { digests[it] == expectedSha256 }.ifEmpty { candidates }
+        return pool.maxWithOrNull(compareBy<File> { it.lastModified() }.thenBy { it.name })
+    }
+
+    private suspend fun runInstaller(mode: String, seconds: Long, environment: Map<String, String> = emptyMap()): Int = coroutineScope {
+        val installer = listOf("/usr/bin/python3", "$GUEST/install.py", mode)
+        val command = if (environment.isEmpty()) installer else listOf("/usr/bin/env") +
+            environment.map { (key, value) -> "$key=$value" } + installer
+        val process = runtime.processBuilder(*command.toTypedArray()).start()
+        val output = launch(Dispatchers.IO) {
+            runCatching { process.inputStream.bufferedReader().useLines { lines -> lines.forEach {
+                if (it.startsWith("ASTRBOT_TRANSFER ")) runCatching {
+                    DesktopInstallStore.guestProgress(JSONObject(it.removePrefix("ASTRBOT_TRANSFER ")))
+                } else RuntimeStore.log(context, LogCategory.DESKTOP).append(SecretRedactor.redact(it))
+            } } }
+        }
+        try {
+            var remaining = seconds * 1000
+            var previous = android.os.SystemClock.elapsedRealtime()
+            while (process.isAlive) {
+                delay(250)
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (DesktopInstallStore.state.value.stage != DesktopInstallStage.PAUSED) remaining -= now - previous
+                previous = now
+                checkLocalized(remaining > 0) { AppText.get(R.string.desktop_install_failed) }
+            }
+            output.join()
+            if (process.exitValue() == 130) throw DesktopInstallStopped()
+            process.exitValue()
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                if (process.isAlive) {
+                    process.destroy()
+                    if (!process.waitFor(8, TimeUnit.SECONDS)) { process.destroyForcibly(); process.waitFor(3, TimeUnit.SECONDS) }
+                }
+                runCatching { process.inputStream.close() }; output.cancelAndJoin()
+            }
+        }
+    }
+
+    fun uninstall() {
+        setDesired(false); setQqDesired(false)
+        listOf("qq", "qq.installing", "qq.previous", "qq.json", "download.deb", "download-source.json", "download-control.json", "qq-runtime", "libguest-compat.so", "libguest-compat.so.new", "compat-profile.json").forEach { DurableFiles.delete(File(directory, it)) }
+        DurableFiles.delete(marker)
+        for ((name, script) in listOf("desktop-start" to "desktop.sh", "qq-desktop" to "qq.sh", "guest-compat" to "guest-compat")) {
+            val link = File(runtime.rootfs, "usr/local/bin/$name")
+            if (runCatching { Os.readlink(link.path) }.getOrNull() == "$GUEST/$script") link.delete()
+        }
+    }
+
+    fun diagnosticTail(): String = buildString {
+        append(RuntimeStore.log(context, LogCategory.DESKTOP).tail())
+        listOf("xvfb", "fluxbox", "vnc", "novnc").forEach { name ->
+            val file = File(directory, "logs/$name.log")
+            if (file.isFile && file.length() <= 2 * 1024 * 1024) append("\n[$name]\n").append(file.readText().takeLast(12000))
+        }
+    }.takeLast(120000)
+
+    companion object {
+        const val GUEST = "/manager/extensions/desktop"
+        const val WEB_UI_URL = "http://127.0.0.1:6081/vnc.html?resize=scale&autoconnect=true"
+        const val TERMINAL_ENVIRONMENT = "export DISPLAY=:20 XAUTHORITY=$GUEST/Xauthority HOME=$GUEST/qq-home XDG_CONFIG_HOME=$GUEST/qq-home/.config XDG_DATA_HOME=$GUEST/qq-home/.local/share XDG_CACHE_HOME=$GUEST/qq-home/.cache"
+    }
+}
