@@ -364,7 +364,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                 ssh.stop(paused = sshRepository.desired())
                 cpolar.stop(paused = cpolarRepository.desired())
                 harness.stop()
-                snowluma.stop()
+                snowluma.stop("maintenance")
                 desktop.stop(paused = desktopRepository.desired())
             }
             if (action == "desktop-install") {
@@ -435,7 +435,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                     updateState { it.copy(notice = AppText.get(R.string.snowluma_license_accepted)) }
                 }
                 "snowluma-install" -> {
-                    snowluma.stop()
+                    snowluma.stop("snowluma-install")
                     snowLumaRepository.setDesired(false)
                     desktop.stopQq()
                     desktopRepository.setQqDesired(false)
@@ -445,7 +445,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                 "snowluma-start" -> startSnowLuma()
                 "snowluma-stop" -> {
                     snowLumaRepository.setDesired(false)
-                    snowluma.stop()
+                    snowluma.stop("snowluma-stop")
                     desktop.stopQq()
                     desktopRepository.setQqDesired(false)
                     snowLumaRepository.refresh()
@@ -453,7 +453,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                 "snowluma-uninstall" -> {
                     snowLumaRepository.setDesired(false)
                     snowLumaRepository.setPreferred(false)
-                    snowluma.stop()
+                    snowluma.stop("snowluma-uninstall")
                     desktop.stopQq()
                     desktopRepository.setQqDesired(false)
                     snowLumaRepository.uninstall()
@@ -488,7 +488,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                 "desktop-start" -> { desktop.start(); desktopRepository.setDesired(true); desktop.refresh() }
                 "desktop-stop" -> {
                     desktopRepository.setDesired(false); desktopRepository.setQqDesired(false)
-                    snowLumaRepository.setDesired(false); snowluma.stop()
+                    snowLumaRepository.setDesired(false); snowluma.stop("desktop-stop")
                     desktop.stop(); desktop.refresh()
                 }
                 "desktop-qq-install" -> {
@@ -516,9 +516,9 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                     }
                     desktopRepository.setDesired(true); desktopRepository.setQqDesired(true); desktop.refresh()
                 }
-                "desktop-qq-stop" -> { desktopRepository.setQqDesired(false); snowluma.stop(); desktop.stopQq() }
+                "desktop-qq-stop" -> { desktopRepository.setQqDesired(false); snowluma.stop("qq-stopped"); desktop.stopQq() }
                 "reset-webui-password" -> resetWebUiPassword(requireNotNull(id))
-                "desktop-uninstall" -> { snowLumaRepository.setDesired(false); snowluma.stop(); desktop.stop(); desktopRepository.uninstall(); desktop.refresh() }
+                "desktop-uninstall" -> { snowLumaRepository.setDesired(false); snowluma.stop("desktop-uninstall"); desktop.stop(); desktopRepository.uninstall(); desktop.refresh() }
                 "terminal-new" -> terminal.start(newSession = true)
                 "terminal-start" -> terminal.start(terminalSessionId ?: TerminalStore.state.value.selectedId)
                 "terminal-restart" -> {
@@ -556,23 +556,23 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                     install()
                     checkLocalized(RuntimeStore.state.value.componentsReady) { AppText.get(R.string.ui_this_apk_contains_only_the_base_runtime_complete_resources) }
                     configuration.prepareDefaults()
+                    val preferSnowLuma = id == null && SnowLumaStore.state.value.installed && SnowLumaStore.state.value.licenseAccepted
                     // Restart-all also restarts a desktop that was running before the restart.
                     val desktopWasRunning = action == "restart" && id == null && DesktopStore.state.value.running
                     val qqWasRunning = desktopWasRunning && DesktopStore.state.value.qqRunning
                     if (action == "restart" && id == null) {
+                        if (preferSnowLuma) snowluma.stop("restart")
                         desktopRepository.setQqDesired(false)
                         desktop.stopQq()
                         desktopRepository.setDesired(false)
                         desktop.stop()
                     }
                     // NapCat is no longer a home service: start-all runs AstrBot and the SnowLuma bridge.
-                    val preferSnowLuma = id == null && SnowLumaStore.state.value.installed && SnowLumaStore.state.value.licenseAccepted
                     val ids = id?.let { listOf(it) } ?: listOf(ServiceId.ASTRBOT)
                     if (ServiceId.NAPCAT in ids) {
+                        snowLumaRepository.setPreferred(false); snowLumaRepository.setDesired(false); snowluma.stop("napcat-selected")
                         desktopRepository.setQqDesired(false); desktop.stopQq()
-                        snowLumaRepository.setPreferred(false); snowLumaRepository.setDesired(false); snowluma.stop()
                     }
-                    if (preferSnowLuma && action == "restart") snowluma.stop()
                     if (action == "restart") ids.reversed().forEach { supervisors.getValue(it).stop() }
                     for (serviceId in ids) {
                         checkLocalized(preferences.edit().putBoolean("desired_${serviceId.name}", true).commit()) { AppText.get(R.string.ui_unable_to_save_runtime_preferences_check_storage_space) }
@@ -597,7 +597,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                 }
                 "stop" -> {
                     if (id == null) {
-                        snowLumaRepository.setDesired(false); snowluma.stop()
+                        snowLumaRepository.setDesired(false); snowluma.stop("stop-all")
                         // Stop-all also closes the desktop and the original QQ it owns.
                         desktopRepository.setDesired(false); desktopRepository.setQqDesired(false)
                         desktop.stop()
@@ -1145,7 +1145,11 @@ class RuntimeController(private val context: Context, private val scope: Corouti
     private fun retainLogs() {
         runCatching {
             val active = supervisors.filterValues { it.state.value.let { state -> state.desiredRunning || state.process != ProcessState.STOPPED } }.keys
-            val result = logRetention.enforce(active)
+            val result = logRetention.enforce(
+                active,
+                snowLumaActive = SnowLumaStore.state.value.active,
+                standaloneQqActive = DesktopStore.state.value.qqRunning,
+            )
             if (result.deletedFiles > 0) event(AppText.get(R.string.ui_historical_log_cleanup_files_kib, result.deletedFiles, result.deletedBytes / 1024))
             if (result.deferredGroups > 0 && result.deferredGroups != lastLogRetentionDeferred)
                 event(AppText.get(R.string.ui_some_logs_cannot_be_cleaned_yet_active_recently_written))
@@ -1176,7 +1180,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
         checkLocalized(SnowLumaStore.state.value.installed) { AppText.get(R.string.snowluma_install_first) }
         val wasActive = SnowLumaStore.state.value.active
         updateState { it.copy(phase = AppText.get(R.string.snowluma_password_saving)) }
-        snowluma.stop()
+        snowluma.stop("password-change")
         try {
             snowLumaRepository.setPassword(requested?.takeIf { it.isNotBlank() } ?: snowLumaRepository.generatePassword())
             updateState { it.copy(notice = AppText.get(R.string.snowluma_password_saved)) }

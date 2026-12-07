@@ -1,6 +1,7 @@
 package io.astrbot.android.runtime
 
 import android.content.Context
+import android.os.PowerManager
 import io.astrbot.android.AppText
 import io.astrbot.android.R
 import io.astrbot.android.checkLocalized
@@ -14,6 +15,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.UUID
 
@@ -113,7 +115,16 @@ class DesktopEngine(private val context: Context, private val scope: CoroutineSc
             lifecycle.withLock {
                 if (qq === owned) {
                     qq = null; qqMonitor = null
-                    RuntimeStore.log(context, LogCategory.DESKTOP).append("[QQ] launcher exited: ${owned.process.exitValue()}")
+                    val exitCode = owned.process.exitValue()
+                    RuntimeStore.log(context, LogCategory.DESKTOP).append("[QQ] launcher exited: $exitCode")
+                    runCatching {
+                        val power = context.getSystemService(PowerManager::class.java)
+                        RuntimeStore.log(context, LogCategory.MANAGER).append("${Instant.now()} qq launcher exited " +
+                            "session=${owned.session} exitCode=$exitCode interactive=${power.isInteractive} " +
+                            "powerSaveMode=${power.isPowerSaveMode} " +
+                            "ignoringBatteryOptimizations=${power.isIgnoringBatteryOptimizations(context.packageName)} " +
+                            "networkState=${NetworkConnectivity.snapshot(context).state.name}")
+                    }
                     val previousOutput = qqOutput; qqOutput = null
                     val error = try {
                         finish("qq", owned, previousOutput)

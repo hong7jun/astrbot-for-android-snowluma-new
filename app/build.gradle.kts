@@ -101,6 +101,9 @@ android {
         // Complete builds target ARM64 and must not carry the x86 development image.
         if (bundledRuntime) ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~:x86_64"
     }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
     flavorDimensions += "runtime"
     productFlavors {
         create("bootstrap") {
@@ -245,4 +248,6 @@ dependencies {
     androidTestImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     androidTestImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
     androidTestImplementation("com.google.zxing:core:3.5.3")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }

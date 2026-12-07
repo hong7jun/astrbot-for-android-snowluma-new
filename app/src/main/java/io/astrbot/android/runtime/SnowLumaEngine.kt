@@ -1,6 +1,7 @@
 package io.astrbot.android.runtime
 
 import android.content.Context
+import android.os.SystemClock
 import android.system.Os
 import android.util.AtomicFile
 import io.astrbot.android.AppText
@@ -9,6 +10,8 @@ import io.astrbot.android.checkLocalized
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -16,7 +19,10 @@ import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.security.SecureRandom
+import java.time.Instant
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class SnowLumaState(
     val installed: Boolean = false, val version: String? = null, val licenseAccepted: Boolean = false,
@@ -60,9 +66,13 @@ class SnowLumaRepository(private val context: Context) {
 
     fun prepareAssets() {
         val scripts = File(directory, "scripts").apply { mkdirs() }
-        for (name in listOf("install.py", "start.sh", "sources.json", "password.py")) {
+        for (name in ASSET_FILES) {
             context.assets.open("runtime/snowluma/$name").use { input -> File(scripts, name).outputStream().use { input.copyTo(it) } }
         }
+    }
+
+    companion object {
+        internal val ASSET_FILES = listOf("install.py", "start.sh", "sources.json", "password.py", "pipe-guard.cjs")
     }
 
     private val passwordFile get() = File(context.filesDir, "persistent/manager/snowluma-initial-password")
@@ -175,85 +185,183 @@ class SnowLumaRepository(private val context: Context) {
     }
 }
 
+/** Keeps one EPIPE stack trace but suppresses a continuous Node write-error storm. */
+internal class SnowLumaEpipeLimiter(private val maxLines: Int = 64) {
+    private var epipeRun = false
+    private var emitted = 0
+    private var summarized = false
+
+    init { require(maxLines >= 8) }
+
+    fun accept(line: String): String? {
+        val trimmed = line.trim()
+        val epipe = trimmed.length <= 200 && trimmed.contains("Error: write EPIPE")
+        val detail = epipeRun && (trimmed.startsWith("at ") || trimmed.isEmpty() ||
+            trimmed.startsWith("code: 'EPIPE'") || trimmed.startsWith("errno:") ||
+            trimmed.startsWith("path:") || trimmed.startsWith("syscall: 'write'") ||
+            trimmed == "{" || trimmed == "}")
+        if (!epipe && !detail) {
+            epipeRun = false
+            emitted = 0
+            summarized = false
+            return line
+        }
+        if (!epipeRun) {
+            epipeRun = true
+            emitted = 0
+            summarized = false
+        }
+        if (emitted < maxLines) {
+            emitted++
+            return line
+        }
+        if (!summarized) {
+            summarized = true
+            return "[snowluma] repeated EPIPE output suppressed"
+        }
+        return null
+    }
+}
+
 /** The foreground runtime service owns this process tree; closing its page keeps it running. */
 class SnowLumaEngine(private val context: Context, private val scope: CoroutineScope) {
+    private data class Owned(
+        val process: Process,
+        val startedAt: Long,
+        val exitLogged: AtomicBoolean = AtomicBoolean(false),
+    )
+
     private val repository = SnowLumaRepository(context)
     private val runtime = BootstrapRuntime(context)
     private val client = OkHttpClient.Builder().connectTimeout(1, TimeUnit.SECONDS).readTimeout(2, TimeUnit.SECONDS)
         .callTimeout(3, TimeUnit.SECONDS).followRedirects(false).build()
-    private var process: Process? = null
+    private val lifecycle = Mutex()
+    private val startAbortReason = AtomicReference<String?>()
+    @Volatile
+    private var process: Owned? = null
     private var output: Job? = null
     private var monitor: Job? = null
 
-    suspend fun start() = withContext(Dispatchers.IO) {
-        if (process?.isAlive == true && SnowLumaStore.state.value.ready) return@withContext
-        if (process != null) stop()
-        repository.refresh()
-        checkLocalized(SnowLumaStore.state.value.installed) { AppText.get(R.string.snowluma_install_first) }
-        checkLocalized(repository.licenseAccepted()) { AppText.get(R.string.snowluma_license_required) }
-        checkLocalized(DesktopStore.state.value.qqRunning) { AppText.get(R.string.snowluma_qq_required) }
-        val port = repository.webUiPort
-        // A killed runtime can leave an orphan WebUI holding the port; reap it before binding again.
-        runCatching {
-            val cleanup = runtime.processBuilder("/bin/sh", "-lc",
-                "command -v pkill >/dev/null 2>&1 && pkill -f '[i]ndex.mjs' >/dev/null 2>&1 || true").start()
-            cleanup.waitFor(10, TimeUnit.SECONDS)
-        }
-        withTimeoutOrNull(15_000) {
-            while (!runCatching { ServerSocket(port, 1, InetAddress.getByName("127.0.0.1")).use { true } }.getOrDefault(false)) delay(250)
-        }
-        checkLocalized(runCatching { ServerSocket(port, 1, InetAddress.getByName("127.0.0.1")).use { true } }.getOrDefault(false)) {
-            AppText.get(R.string.snowluma_port_busy, port)
-        }
-        repository.prepareAssets()
-        val owned = runtime.processBuilder("/bin/sh", "/manager/extensions/snowluma/scripts/start.sh").start()
-        process = owned
-        SnowLumaStore.state.update { it.copy(active = true, ready = false, error = null) }
-        output = scope.launch(Dispatchers.IO) { runCatching { owned.inputStream.bufferedReader().useLines { lines ->
-            lines.forEach { line ->
-                // Capture the generated bootstrap password before the log redacts it.
-                Regex("initial credentials: user=admin password=([0-9a-fA-F]{16})").find(line)
-                    ?.groupValues?.get(1)?.let { repository.rememberCredential(it) }
-                RuntimeStore.log(context, LogCategory.SNOWLUMA).append(line)
-            }
-        } } }
-        monitor = scope.launch(Dispatchers.IO) {
-            while (isActive && process === owned && owned.isAlive) {
-                val ready = runCatching { client.newCall(Request.Builder().url(repository.webUiUrl).build())
-                    .execute().use { it.isSuccessful || it.code in 300..399 } }.getOrDefault(false)
-                if (process === owned) SnowLumaStore.state.update { it.copy(ready = ready) }
-                if (!DesktopStore.state.value.qqRunning) {
-                    // The hooked QQ session is gone; leaving the runtime alone would keep a dead WebUI.
-                    scope.launch(Dispatchers.IO) {
-                        stop()
-                        SnowLumaStore.state.update { it.copy(error = AppText.get(R.string.snowluma_qq_stopped)) }
-                    }
-                    return@launch
-                }
-                delay(2000)
-            }
-            if (process === owned) {
-                SnowLumaStore.state.update { it.copy(active = false, ready = false, error = AppText.get(R.string.snowluma_failed)) }
-            }
-        }
+    suspend fun start() = withContext(Dispatchers.IO) { lifecycle.withLock { startLocked() } }
+
+    private suspend fun startLocked() {
+        startAbortReason.set(null)
+        if (process?.process?.isAlive == true && SnowLumaStore.state.value.ready) return
+        if (process != null) stopLocked("start-replace")
         try {
+            repository.refresh()
+            checkLocalized(SnowLumaStore.state.value.installed) { AppText.get(R.string.snowluma_install_first) }
+            checkLocalized(repository.licenseAccepted()) { AppText.get(R.string.snowluma_license_required) }
+            checkLocalized(DesktopStore.state.value.qqRunning) { AppText.get(R.string.snowluma_qq_required) }
+            val port = repository.webUiPort
+            // A killed runtime can leave an orphan WebUI holding the port; reap it before binding again.
+            runCatching {
+                val cleanup = runtime.processBuilder("/bin/sh", "-lc",
+                    "command -v pkill >/dev/null 2>&1 && pkill -f '[i]ndex.mjs' >/dev/null 2>&1 || true").start()
+                cleanup.waitFor(10, TimeUnit.SECONDS)
+            }
+            withTimeoutOrNull(15_000) {
+                while (!runCatching { ServerSocket(port, 1, InetAddress.getByName("127.0.0.1")).use { true } }.getOrDefault(false)) delay(250)
+            }
+            checkLocalized(runCatching { ServerSocket(port, 1, InetAddress.getByName("127.0.0.1")).use { true } }.getOrDefault(false)) {
+                AppText.get(R.string.snowluma_port_busy, port)
+            }
+            repository.prepareAssets()
+            val owned = Owned(
+                runtime.processBuilder("/bin/sh", "/manager/extensions/snowluma/scripts/start.sh").start(),
+                SystemClock.elapsedRealtime(),
+            )
+            process = owned
+            SnowLumaStore.state.update { it.copy(active = true, ready = false, error = null) }
+            output = scope.launch(Dispatchers.IO) { runCatching { owned.process.inputStream.bufferedReader().useLines { lines ->
+                val limiter = SnowLumaEpipeLimiter()
+                lines.forEach { line ->
+                    // Capture the generated bootstrap password before the log redacts it.
+                    Regex("initial credentials: user=admin password=([0-9a-fA-F]{16})").find(line)
+                        ?.groupValues?.get(1)?.let { repository.rememberCredential(it) }
+                    limiter.accept(line)?.let { RuntimeStore.log(context, LogCategory.SNOWLUMA).append(it) }
+                }
+            } } }
+            monitor = scope.launch(Dispatchers.IO) {
+                var abortReason: String? = null
+                while (isActive && process === owned && owned.process.isAlive) {
+                    val ready = runCatching { client.newCall(Request.Builder().url(repository.webUiUrl).build())
+                        .execute().use { it.isSuccessful || it.code in 300..399 } }.getOrDefault(false)
+                    if (process === owned) SnowLumaStore.state.update { it.copy(ready = ready) }
+                    if (!DesktopStore.state.value.qqRunning) {
+                        // The hooked QQ session is gone; leaving the runtime alone would keep a dead WebUI.
+                        abortReason = "qq-stopped"
+                        startAbortReason.compareAndSet(null, abortReason)
+                        owned.process.destroy()
+                        break
+                    }
+                    delay(2000)
+                }
+                if (process === owned) {
+                    if (!owned.process.isAlive) {
+                        val code = runCatching { owned.process.exitValue() }.getOrDefault(-1)
+                        logRunnerExit(owned, code)
+                    }
+                    SnowLumaStore.state.update { it.copy(active = false, ready = false,
+                        error = if (abortReason == "qq-stopped") AppText.get(R.string.snowluma_qq_stopped) else AppText.get(R.string.snowluma_failed)) }
+                }
+                abortReason?.let { reason -> scope.launch(Dispatchers.IO) { stop(reason) } }
+            }
             withTimeout(120_000) { while (!SnowLumaStore.state.value.ready) {
-                checkLocalized(owned.isAlive) { AppText.get(R.string.snowluma_failed) }; delay(250)
+                startAbortReason.get()?.let { error(AppText.get(R.string.snowluma_qq_stopped)) }
+                checkLocalized(owned.process.isAlive) { AppText.get(R.string.snowluma_failed) }; delay(250)
             } }
-        } catch (failure: Throwable) { stop(); throw failure }
-    }
-
-    suspend fun stop() = withContext(NonCancellable + Dispatchers.IO) {
-        val owned = process; process = null
-        monitor?.cancelAndJoin(); monitor = null
-        if (owned != null) {
-            owned.destroy()
-            if (!owned.waitFor(8, TimeUnit.SECONDS)) { owned.destroyForcibly(); owned.waitFor(3, TimeUnit.SECONDS) }
-            runCatching { owned.inputStream.close() }
+            startAbortReason.set(null)
+        } catch (failure: Throwable) {
+            val reason = startAbortReason.getAndSet(null) ?: "start-failed"
+            withContext(NonCancellable) { stopLocked(reason) }
+            throw failure
         }
-        output?.cancelAndJoin(); output = null
-        SnowLumaStore.state.update { it.copy(active = false, ready = false) }
     }
 
-    suspend fun close() { stop(); client.dispatcher.executorService.shutdown(); client.connectionPool.evictAll() }
+    suspend fun stop(reason: String = "unspecified") = withContext(NonCancellable + Dispatchers.IO) {
+        lifecycle.withLock { stopLocked(reason) }
+    }
+
+    private suspend fun stopLocked(reason: String) {
+        managerEvent("snowluma stop requested reason=${reason.replace(Regex("[^A-Za-z0-9_.-]"), "_").take(80)}")
+        val owned = process; process = null
+        try {
+            if (owned != null) {
+                owned.process.destroy()
+                if (!owned.process.waitFor(8, TimeUnit.SECONDS)) {
+                    owned.process.destroyForcibly()
+                    owned.process.waitFor(3, TimeUnit.SECONDS)
+                }
+                val code = runCatching { owned.process.exitValue() }.getOrDefault(-1)
+                logRunnerExit(owned, code)
+                runCatching { owned.process.inputStream.close() }
+            }
+            monitor?.cancelAndJoin()
+            output?.cancelAndJoin()
+        } finally {
+            monitor = null
+            output = null
+            SnowLumaStore.state.update { it.copy(active = false, ready = false) }
+        }
+    }
+
+    suspend fun close() = withContext(NonCancellable + Dispatchers.IO) {
+        lifecycle.withLock {
+            try { stopLocked("service-close") }
+            finally {
+                client.dispatcher.executorService.shutdown()
+                client.connectionPool.evictAll()
+            }
+        }
+    }
+
+    private fun logRunnerExit(owned: Owned, code: Int) {
+        if (!owned.exitLogged.compareAndSet(false, true)) return
+        managerEvent("snowluma runner exited code=$code elapsedMs=${SystemClock.elapsedRealtime() - owned.startedAt}")
+    }
+
+    private fun managerEvent(message: String) {
+        runCatching { RuntimeStore.log(context, LogCategory.MANAGER).append("${Instant.now()} $message") }
+    }
 }

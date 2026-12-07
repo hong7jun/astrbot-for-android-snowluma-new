@@ -17,4 +17,4 @@ export SNOWLUMA_HOOK_AUTOLOAD=0
 export SNOWLUMA_HOOK_RUNTIME_DIR="$desktop/qq-runtime"
 export SNOWLUMA_WEBUI_HOST=127.0.0.1
 export SNOWLUMA_WEBUI_PORT=5099
-exec /usr/bin/python3 "$desktop/guest-compat" ./node ./index.mjs
+exec /usr/bin/python3 "$desktop/guest-compat" ./node --require "$base/scripts/pipe-guard.cjs" ./index.mjs

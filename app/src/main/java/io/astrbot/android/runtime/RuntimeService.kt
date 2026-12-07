@@ -8,6 +8,8 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import io.astrbot.android.MainActivity
@@ -27,6 +29,7 @@ class RuntimeService : Service() {
     private lateinit var controller: RuntimeController
     private val operations = ConcurrentHashMap.newKeySet<Job>()
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -36,6 +39,13 @@ class RuntimeService : Service() {
         startForeground(NOTIFICATION_ID, notification(AppText.get(R.string.ui_preparing_runtime_tasks)))
         wakeLock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "astrbot:runtime")
             .apply { setReferenceCounted(false) }
+        runCatching {
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = getSystemService(WifiManager::class.java)
+                .createWifiLock(mode, "astrbot:runtime-wifi")
+                .apply { setReferenceCounted(false); acquire() }
+        }
         scope.launch {
             while (isActive) {
                 wakeLock?.acquire(10 * 60 * 1000L)
@@ -125,7 +135,8 @@ class RuntimeService : Service() {
         scope.launch {
             try { closingOperations.joinAll(); controller.close() }
             finally {
-                wakeLock?.let { if (it.isHeld) it.release() }
+                runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+                runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
                 scope.cancel()
             }
         }
